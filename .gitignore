@@ -41,3 +41,4 @@ src/*Kopie.cpp
 build.txt
 __pycache__/generate_appid.cpython-36.pyc
 __pycache__/generate_appid.cpython-310.pyc
+AGENTS.md
