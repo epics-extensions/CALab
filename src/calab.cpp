@@ -1,7 +1,7 @@
 ﻿//==================================================================================================
 // Name      : calab.cpp
 // Authors   : Carsten Winkler, Brian Powell
-// Version   : 1.8.0.5
+// Version   : 1.8.0.6
 // Copyright : HZB
 // Description: Modernized CALab core for reading/writing EPICS PVs and LabVIEW events
 // GitHub    : https://github.com/epics-extensions/CALab
@@ -23,6 +23,8 @@
 #include <locale.h>
 #include <string>
 #include <vector>
+#include <memory>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
@@ -56,7 +58,7 @@
 #endif
 
 #ifndef CALAB_VERSION
-#define CALAB_VERSION "1.8.0.5"
+#define CALAB_VERSION "1.8.0.6"
 #endif
 
 
@@ -474,6 +476,8 @@ namespace {
 				task.dataCopy = nullptr; // Ownership moved.
 				pvItem->setHasValue(true);
 			}
+			// Count monitor updates, including alarms and repeated numeric values.
+			pvItem->advanceEventRevision();
 		}
 
 		// If this is an .RTYP PV, update the parent's record type.
@@ -510,6 +514,7 @@ namespace {
 		}
 
 		// If this is a field PV (e.g., 'base.FIELD' but not '.RTYP'), store its string value on the parent.
+		PVItem* updatedParent = nullptr;
 		{
 			// Fast check: contains a dot and does not end with .RTYP.
 			const size_t dotPos = task.pvName.find('.');
@@ -548,6 +553,7 @@ namespace {
 					if (!fieldName.empty() && !fieldString.empty()) {
 						// `setFieldString` performs its own locking; avoid double-locking the same mutex.
 						parentPvItem->setFieldString(fieldName, fieldString);
+						updatedParent = parentPvItem;
 					}
 				}
 			}
@@ -555,11 +561,9 @@ namespace {
 
 		g.removePendingConnection(pvItem);
 
-		// Notify subscribers about the update for this PV and its parent (for field changes).
 		postEventForPv(task.pvName);
-		if (pvItem && pvItem->parent) {
-			postEventForPv(pvItem->parent->getName());
-		}
+		// Record type metadata is internal. Direct .RTYP subscribers still receive it.
+		if (updatedParent) postEventForPv(updatedParent->getName());
 		g.notify();
 	}
 
@@ -630,10 +634,19 @@ namespace {
 		g_vcCv.notify_one();
 	}
 
-	// Manages LabVIEW User Event registrations for PVs.
+	// All mutable subscription state is protected by EventRegistry::mtx.
+	struct EventSubscription {
+		sResult* target;
+		std::optional<std::uint64_t> lastRevision;
+		bool posting = false;
+
+		explicit EventSubscription(sResult* result) : target(result) {}
+	};
+
 	struct EventRegistry {
 		std::mutex mtx;
-		std::unordered_map<std::string, std::vector<std::pair<LVUserEventRef, sResult*>>> map;
+		using Subscribers = std::unordered_map<LVUserEventRef, std::shared_ptr<EventSubscription>>;
+		std::unordered_map<std::string, Subscribers> map;
 	} g_eventRegistry;
 
 } // end anonymous namespace
@@ -2547,6 +2560,66 @@ extern "C" EXPORT MgErr aborted(InstanceDataPtr* instanceState) {
 // LabVIEW User Event API Implementation
 // =================================================================================
 
+namespace {
+	// Initial, regular and deferred notifications all claim the same PV revision.
+	void postToSubscriber(PVItem& pv, LVUserEventRef ref) {
+		const auto& name = pv.getName();
+		std::shared_ptr<EventSubscription> sub;
+		sResult* target = nullptr;
+		MgErr error = mgNoErr;
+		try {
+			{
+				std::lock_guard<std::mutex> stateLock(pv.ioMutex());
+				{
+					std::lock_guard<std::mutex> lock(g_eventRegistry.mtx);
+					auto group = g_eventRegistry.map.find(name);
+					if (group == g_eventRegistry.map.end()) return;
+					auto entry = group->second.find(ref);
+					if (entry == group->second.end()) return;
+					sub = entry->second;
+					if (sub->lastRevision == pv.eventRevision()) return;
+					if (sub->posting) {
+						// Never overwrite a cluster being read by PostLVUserEvent.
+						Globals::getInstance().enqueueDeferredEvent(name);
+						return;
+					}
+					sub->posting = true;
+					sub->lastRevision = pv.eventRevision();
+					target = sub->target;
+				}
+				fillResultFromPv(&pv, target);
+			}
+			// LabVIEW may re-enter CALab. Do not hold any locks here.
+			error = PostLVUserEvent(ref, target);
+		}
+		catch (...) {
+			if (target) {
+				std::lock_guard<std::mutex> lock(g_eventRegistry.mtx);
+				sub->posting = false;
+			}
+			CaLabDbgPrintf("postToSubscriber: Exception posting %s", name.c_str());
+			return;
+		}
+
+		{
+			std::lock_guard<std::mutex> lock(g_eventRegistry.mtx);
+			sub->posting = false;
+			if (error == mgNoErr) return;
+
+			// A failed post must not remove a replacement registration.
+			auto group = g_eventRegistry.map.find(name);
+			if (group != g_eventRegistry.map.end()) {
+				auto entry = group->second.find(ref);
+				if (entry != group->second.end() && entry->second == sub && sub->target == target) {
+					group->second.erase(entry);
+					if (group->second.empty()) g_eventRegistry.map.erase(group);
+				}
+			}
+		}
+		CaLabDbgPrintf("PostLVUserEvent failed for %s with error %d", name.c_str(), error);
+	}
+}
+
 extern "C" EXPORT void addEvent(LVUserEventRef* RefNum, sResult* ResultPtr) {
 	Globals& g = Globals::getInstance();
 	if (g.stopped.load()) return;
@@ -2554,49 +2627,40 @@ extern "C" EXPORT void addEvent(LVUserEventRef* RefNum, sResult* ResultPtr) {
 	if (!RefNum || !ResultPtr || DSCheckPtr(ResultPtr) != noErr || !ResultPtr->PVName || DSCheckHandle(ResultPtr->PVName) != noErr) {
 		return;
 	}
-	std::string pvName;
 	LStrHandle h = ResultPtr->PVName;
-	if (h && *h) {
-		pvName.assign(reinterpret_cast<const char*>((*h)->str), (*h)->cnt);
-	}
-	if (pvName.empty()) return;
-
-	PVItem* pvItem = nullptr;
-	bool valueAlreadyExists = false;
-
-	// Ensure the PV exists in the registry.
+	if (!*h || (*h)->cnt <= 0) return;
+	const std::string pvName(reinterpret_cast<const char*>((*h)->str), (*h)->cnt);
+	const LVUserEventRef ref = *RefNum;
+	PVItem* pv = nullptr;
+	bool sendInitial = false;
 	{
 		TimeoutUniqueLock<std::shared_timed_mutex> lock(g.pvRegistryLock, "addEvent:pvRegistryLock", std::chrono::milliseconds(500));
-		if (lock.isLocked()) {
-			auto it = g.pvRegistry.find(pvName);
-			if (it == g.pvRegistry.end()) {
-				auto newPvItem = std::make_unique<PVItem>(pvName);
-				pvItem = newPvItem.get();
-				g.pvRegistry.emplace(pvName, std::move(newPvItem));
-				valueAlreadyExists = false;
-			}
-			else {
-				pvItem = it->second.get();
-				if (pvItem) {
-					valueAlreadyExists = pvItem->hasValue();
-				}
-			}
-		}
-		else {
+		if (!lock.isLocked()) {
 			CaLabDbgPrintf("addEvent: lock timeout on pvRegistryLock");
+			return;
 		}
+		auto& item = g.pvRegistry[pvName];
+		if (!item) item = std::make_unique<PVItem>(pvName);
+		pv = item.get();
 	}
 
-	// Register the (RefNum, ResultPtr) pair for this PV.
 	{
-		std::lock_guard<std::mutex> lock(g_eventRegistry.mtx);
-		g_eventRegistry.map[pvName].emplace_back(*RefNum, ResultPtr);
+		std::lock_guard<std::mutex> stateLock(pv->ioMutex());
+		std::lock_guard<std::mutex> eventLock(g_eventRegistry.mtx);
+		auto& subscribers = g_eventRegistry.map[pvName];
+		auto existing = subscribers.find(ref);
+		if (existing != subscribers.end()) {
+			// Rebinding the output cluster does not restart the subscription.
+			existing->second->target = ResultPtr;
+			return;
+		}
+		auto sub = std::make_shared<EventSubscription>(ResultPtr);
+		sendInitial = pv->hasValue();
+		if (!sendInitial) sub->lastRevision = pv->eventRevision();
+		subscribers.emplace(ref, std::move(sub));
 	}
 
-	// If the PV already has a value, post an event immediately.
-	if (valueAlreadyExists) {
-		postEventForPv(pvName);
-	}
+	if (sendInitial) postToSubscriber(*pv, ref);
 	g.notify();
 }
 
@@ -2607,11 +2671,8 @@ extern "C" EXPORT void destroyEvent(LVUserEventRef* RefNum) {
 	{
 		std::lock_guard<std::mutex> lock(g_eventRegistry.mtx);
 		for (auto it = g_eventRegistry.map.begin(); it != g_eventRegistry.map.end(); ) {
-			auto& vec = it->second;
-			vec.erase(std::remove_if(vec.begin(), vec.end(),
-				[&](const auto& pair) { return pair.first == *RefNum; }), vec.end());
-
-			if (vec.empty()) {
+			it->second.erase(*RefNum);
+			if (it->second.empty()) {
 				it = g_eventRegistry.map.erase(it);
 			}
 			else {
@@ -2624,78 +2685,28 @@ extern "C" EXPORT void destroyEvent(LVUserEventRef* RefNum) {
 
 void postEventForPv(const std::string& pvName) {
 	if (pvName.empty()) return;
-
-	// Locate the PVItem.
-	PVItem* pvItem = nullptr;
+	Globals& g = Globals::getInstance();
+	PVItem* pv = nullptr;
 	{
-		std::shared_lock<std::shared_timed_mutex> rlock(Globals::getInstance().pvRegistryLock, std::try_to_lock);
-		if (!rlock.owns_lock()) {
-			Globals::getInstance().enqueueDeferredEvent(pvName);
+		std::shared_lock<std::shared_timed_mutex> lock(g.pvRegistryLock, std::try_to_lock);
+		if (!lock.owns_lock()) {
+			g.enqueueDeferredEvent(pvName);
 			return;
 		}
-		auto it = Globals::getInstance().pvRegistry.find(pvName);
-		if (it == Globals::getInstance().pvRegistry.end() || !it->second) return;
-		pvItem = it->second.get();
+		auto it = g.pvRegistry.find(pvName);
+		if (it == g.pvRegistry.end() || !it->second) return;
+		pv = it->second.get();
 	}
 
-	// Snapshot subscribers to avoid holding the lock during LV calls.
-	std::vector<std::pair<LVUserEventRef, sResult*>> subscribers;
+	std::vector<LVUserEventRef> refs;
 	{
 		std::lock_guard<std::mutex> lock(g_eventRegistry.mtx);
-		auto it = g_eventRegistry.map.find(pvName);
-		if (it != g_eventRegistry.map.end()) {
-			subscribers = it->second;
-		}
+		auto group = g_eventRegistry.map.find(pvName);
+		if (group == g_eventRegistry.map.end()) return;
+		refs.reserve(group->second.size());
+		for (const auto& entry : group->second) refs.push_back(entry.first);
 	}
-
-	if (subscribers.empty()) return;
-
-	// Prepare and post an event for each subscriber.
-	for (auto& sub : subscribers) {
-		LVUserEventRef ref = sub.first;
-		sResult* target = sub.second;
-		if (!target) continue;
-
-		// Update the target cluster with the current PV state.
-		{
-			std::lock_guard<std::mutex> lock(pvItem->ioMutex());
-			fillResultFromPv(pvItem, target);
-		}
-
-		// Fire the LabVIEW user event.
-		MgErr postErr = mgNoErr;
-		try {
-			postErr = PostLVUserEvent(ref, target);
-		} catch (...) {
-			CaLabDbgPrintf("postEventForPv: Exception while posting event for %s", pvName.c_str());
-			continue;
-		}
-		if (postErr != mgNoErr) {
-			// remove event from registry
-			bool removalFailed = false;
-			{
-				std::lock_guard<std::mutex> registryLock(g_eventRegistry.mtx);
-				try {
-					auto it = g_eventRegistry.map.find(pvName);
-					if (it != g_eventRegistry.map.end()) {
-						auto& vec = it->second;
-						vec.erase(std::remove_if(vec.begin(), vec.end(),
-							[&](const auto& pair) { return pair.first == ref; }), vec.end());
-						if (vec.empty()) {
-							g_eventRegistry.map.erase(it);
-						}
-					}
-				}
-				catch (...) {
-					removalFailed = true;
-				}
-			}
-			if (removalFailed) {
-				CaLabDbgPrintf("postEventForPv: Exception while removing failed event for %s", pvName.c_str());
-			}
-			CaLabDbgPrintf("PostLVUserEvent failed for %s with error %d", pvName.c_str(), postErr);
-		}
-	}
+	for (auto ref : refs) postToSubscriber(*pv, ref);
 }
 
 // =================================================================================

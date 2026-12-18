@@ -1,5 +1,16 @@
 ﻿Changelog of CA Lab
 
+Unreleased
+* Fixed duplicate LabVIEW user events in CaLabEvent.vi when a PV
+  update coincides with registration or event delivery is deferred.
+  Alarm changes still trigger events even if the value stays the same.
+* Only new subscribers receive the cached PV value. Registering the
+  same user event for the same PV again no longer duplicates future
+  notifications.
+* Internal .RTYP updates no longer trigger events for the parent PV.
+  Direct subscribers to .RTYP still receive updates.
+
+---
 V1.8.0.5 (Released: October 2026)
 * EPICS base updated to 7.0.11
 

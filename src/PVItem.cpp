@@ -294,6 +294,7 @@ void PVItem::setSeverity(int16_t sev) {
 void PVItem::setConnected(bool connected) {
     if (connected != isConnected_.load()) {
         isConnected_.store(connected);
+        advanceEventRevision();
         updateChangeHash();
     }
 }
@@ -1038,9 +1039,11 @@ void PVItem::setFieldString(const std::string& fieldName, const std::string& val
             precCached_.store(static_cast<int>(v), std::memory_order_relaxed);
         }
     }
-    // Keep full history for other consumers
     std::lock_guard<std::mutex> lk(io_mtx_);
+    auto it = fieldValues_.find(fieldName);
+    if (it != fieldValues_.end() && it->second == value) return;
     fieldValues_[fieldName] = value;
+    advanceEventRevision();
 }
 
 bool PVItem::tryGetFieldString_callerLocked(const std::string& fieldName, std::string& out) const {

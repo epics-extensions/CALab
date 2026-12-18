@@ -101,6 +101,10 @@ public:
     // Provides thread-safe access to the main mutex.
     std::mutex& ioMutex() const { return io_mtx_; }
 
+    // Per-instance notification sequence. Access only while holding ioMutex().
+    std::uint64_t eventRevision() const { return eventRevision_; }
+    void advanceEventRevision() { ++eventRevision_; }
+
     // Conversion helpers (alphabetically sorted by method name)
     std::vector<double> dbrValue2Double() const;
     std::vector<long> dbrValue2Long() const;
@@ -158,6 +162,7 @@ public:
 
 private:
     // Member data
+    std::uint64_t eventRevision_ = 0;
     std::atomic<std::size_t> changeHash_{ 0 };
     std::atomic<short> dbrType_;
     // Guard to avoid issuing duplicate enum metadata requests while one is pending.
